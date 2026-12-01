@@ -85,7 +85,10 @@ def get_connection():
             )
         dsn = get_normalized_pg_url()
         # Agregar sslmode=require si nos conectamos a proveedores cloud como Supabase o Neon
-        conn_kwargs = {"cursor_factory": RealDictCursor}
+        conn_kwargs = {
+            "cursor_factory": RealDictCursor,
+            "connect_timeout": 10
+        }
         if "sslmode" not in dsn and any(host in dsn for host in ("supabase", "render", "railway", "neon")):
             conn_kwargs["sslmode"] = "require"
         return psycopg2.connect(dsn, **conn_kwargs)
@@ -191,16 +194,23 @@ def get_or_create_user(user_id: int, username: str = "", first_name: str = "") -
         cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
         row = cursor.fetchone()
         if row:
-            # Actualizar datos de usuario si cambiaron
-            cursor.execute(
-                "UPDATE users SET username = ?, first_name = ? WHERE user_id = ?",
-                (username or "", first_name or "", user_id)
-            )
+            # Preservar el nombre/username reales si se llama sin datos (ej. desde add_transaction)
+            existing_username = row["username"] or ""
+            existing_first_name = row["first_name"] or ""
+            new_username = username if username else existing_username
+            new_first_name = first_name if first_name else existing_first_name
+            if new_username != existing_username or new_first_name != existing_first_name:
+                cursor.execute(
+                    "UPDATE users SET username = ?, first_name = ? WHERE user_id = ?",
+                    (new_username, new_first_name, user_id)
+                )
+                cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+                row = cursor.fetchone()
             return dict(row)
 
         cursor.execute(
             "INSERT INTO users (user_id, username, first_name, currency) VALUES (?, ?, ?, ?)",
-            (user_id, username or "", first_name or "", getattr(config, "DEFAULT_CURRENCY", "$"))
+            (user_id, username or "", first_name or "Usuario", getattr(config, "DEFAULT_CURRENCY", "$"))
         )
         cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
         return dict(cursor.fetchone())

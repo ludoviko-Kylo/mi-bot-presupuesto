@@ -139,5 +139,15 @@ class TestBudgetBot(unittest.TestCase):
         finally:
             config.DATABASE_URL = orig_db_url
 
+    def test_preserve_user_profile_on_add_transaction(self):
+        # Verifica que add_transaction no borre username/first_name existentes
+        add_transaction(self.test_user_id, "gasto", 25.0, "Comida", "Almuerzo")
+        with get_db_cursor() as cursor:
+            cursor.execute("SELECT username, first_name FROM users WHERE user_id = ?", (self.test_user_id,))
+            row = cursor.fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["username"], "test_user")
+        self.assertEqual(row["first_name"], "Tester")
+
 if __name__ == "__main__":
     unittest.main()

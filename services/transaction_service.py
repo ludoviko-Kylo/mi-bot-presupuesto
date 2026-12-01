@@ -169,8 +169,8 @@ def add_transaction(
     clean_category = category.strip().capitalize() or "Otros"
     clean_description = (description or "").strip()
 
-    # Asegurar que el usuario exista en la tabla users
-    get_or_create_user(user_id, username="", first_name="Usuario")
+    # Asegurar que el usuario exista en la tabla users sin sobrescribir su nombre real
+    get_or_create_user(user_id)
 
     final_created_at = created_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 

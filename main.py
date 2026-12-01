@@ -1,5 +1,6 @@
 import logging
 import sys
+import time
 from pathlib import Path
 
 # Asegurar codificación UTF-8 en consolas Windows
@@ -86,7 +87,20 @@ def run_local_server(port: int = None, host: str = None) -> None:
             clean_path = parsed.path.rstrip("/")
 
             if clean_path in ("/api/health", "/health"):
-                resp = json.dumps({"status": "ok", "app": "mi-bot-presupuesto"}).encode("utf-8")
+                db_status = "ok"
+                try:
+                    with get_db_cursor() as cursor:
+                        cursor.execute("SELECT 1")
+                        cursor.fetchone()
+                except Exception as db_err:
+                    db_status = "error"
+                    logger.warning(f"Healthcheck DB warning: {db_err}")
+
+                resp = json.dumps({
+                    "status": "ok",
+                    "app": "mi-bot-presupuesto",
+                    "db": db_status
+                }).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(resp)))
@@ -225,11 +239,14 @@ def run_local_server(port: int = None, host: str = None) -> None:
                 self.send_response(404)
                 self.end_headers()
 
-    socketserver.TCPServer.allow_reuse_address = True
+    class ReusableThreadingTCPServer(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
     ports_to_try = [server_port] if server_port != 8000 else [server_port, 8080, 5500, 8001]
     for p in ports_to_try:
         try:
-            with socketserver.TCPServer((server_host, p), QuietHandler) as httpd:
+            with ReusableThreadingTCPServer((server_host, p), QuietHandler) as httpd:
                 print(f"🌐 Panel Web disponible en: http://{server_host}:{p} (API activa)")
                 httpd.serve_forever()
                 break
@@ -277,22 +294,30 @@ def main() -> None:
         print("4. Vuelve a ejecutar: python main.py\n")
         sys.exit(1)
 
-    # 2. Inicializar Base de Datos (PostgreSQL o SQLite)
+    # 2. Iniciar servidor web de inmediato para evitar timeouts de arranque en la nube
+    web_thread = threading.Thread(target=run_local_server, args=(PORT, HOST), daemon=True)
+    web_thread.start()
+
+    # 3. Inicializar Base de Datos (PostgreSQL o SQLite) con reintento rápido
     if is_postgres():
         print("🐘 Conectando a PostgreSQL / Supabase en la nube...")
     else:
         print("📦 Inicializando base de datos SQLite local...")
-    init_db()
-    print("✅ Base de datos lista.")
 
-    # 3. Sincronizar transacciones.json inicial
-    print("📄 Sincronizando transacciones.json...")
-    export_transactions_to_json()
-    print("✅ Archivo transacciones.json actualizado.")
-
-    # 4. Iniciar servidor web en segundo plano
-    web_thread = threading.Thread(target=run_local_server, args=(PORT, HOST), daemon=True)
-    web_thread.start()
+    for attempt in (1, 2):
+        try:
+            init_db()
+            print("✅ Base de datos lista.")
+            print("📄 Sincronizando transacciones.json...")
+            export_transactions_to_json()
+            print("✅ Archivo transacciones.json actualizado.")
+            break
+        except Exception as e:
+            logger.warning(f"Intento {attempt} de conexión a BD fallido: {e}")
+            if attempt == 1:
+                time.sleep(2)
+            else:
+                print(f"⚠️ No se pudo inicializar la BD en el arranque ({e}). Se reintentará al recibir peticiones.")
 
     # 5. Construir la aplicación del bot
     print("🔌 Conectando con la API de Telegram...")
