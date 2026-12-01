@@ -1,10 +1,21 @@
 import os
 import unittest
 from datetime import datetime
-from database import init_db, get_or_create_user, get_db_cursor
+from database import (
+    init_db,
+    get_or_create_user,
+    get_db_cursor,
+    set_user_web_pin,
+    authenticate_user_pin,
+    get_user_by_web_token,
+    list_public_profiles
+)
 from services.transaction_service import (
     add_transaction,
+    update_transaction,
     delete_transaction,
+    clear_all_transactions,
+    get_transactions_for_user,
     get_last_transaction,
     get_balance,
     get_today_summary,
@@ -148,6 +159,64 @@ class TestBudgetBot(unittest.TestCase):
         self.assertIsNotNone(row)
         self.assertEqual(row["username"], "test_user")
         self.assertEqual(row["first_name"], "Tester")
+
+    def test_web_pin_auth_and_multiuser_isolation(self):
+        partner_id = 88888888
+        get_or_create_user(partner_id, "partner_user", "Pareja")
+        with get_db_cursor() as cursor:
+            cursor.execute("DELETE FROM transactions WHERE user_id = ?", (partner_id,))
+
+        try:
+            # 1. Sin clave configurada no se puede autenticar
+            self.assertIsNone(authenticate_user_pin(self.test_user_id, "1234"))
+
+            # 2. Configurar clave para ambos usuarios por separado
+            set_user_web_pin(self.test_user_id, "claveA1")
+            set_user_web_pin(partner_id, "claveB2")
+
+            # 3. Clave incorrecta falla
+            self.assertIsNone(authenticate_user_pin(self.test_user_id, "claveB2"))
+            self.assertIsNone(authenticate_user_pin(partner_id, "claveA1"))
+
+            # 4. Clave correcta genera token válido
+            auth_a = authenticate_user_pin(self.test_user_id, "claveA1")
+            auth_b = authenticate_user_pin(partner_id, "claveB2")
+            self.assertIsNotNone(auth_a)
+            self.assertIsNotNone(auth_b)
+            self.assertEqual(get_user_by_web_token(auth_a["token"])["user_id"], self.test_user_id)
+            self.assertEqual(get_user_by_web_token(auth_b["token"])["user_id"], partner_id)
+
+            # 5. Cada usuario solo ve, edita y borra sus propios movimientos
+            tx_a = add_transaction(self.test_user_id, "gasto", 40.0, "Comida", "Mio")
+            tx_b = add_transaction(partner_id, "gasto", 90.0, "Transporte", "Suyo")
+
+            data_a = get_transactions_for_user(self.test_user_id)
+            data_b = get_transactions_for_user(partner_id)
+            self.assertEqual(data_a["total_count"], 1)
+            self.assertEqual(data_b["total_count"], 1)
+            self.assertEqual(data_a["transactions"][0]["concept"], "Mio")
+            self.assertEqual(data_b["transactions"][0]["concept"], "Suyo")
+
+            # Usuario A no puede editar ni borrar la transacción de Usuario B
+            self.assertIsNone(update_transaction(self.test_user_id, tx_b["id"], "gasto", 10.0, "Comida", "Hack"))
+            self.assertFalse(delete_transaction(self.test_user_id, tx_b["id"]))
+
+            # Borrar todo de Usuario A deja intacto a Usuario B
+            clear_all_transactions(user_id=self.test_user_id)
+            self.assertEqual(get_transactions_for_user(self.test_user_id)["total_count"], 0)
+            self.assertEqual(get_transactions_for_user(partner_id)["total_count"], 1)
+
+            # 6. Cambiar clave revoca el token anterior
+            set_user_web_pin(self.test_user_id, "nueva99")
+            self.assertIsNone(get_user_by_web_token(auth_a["token"]))
+
+            # 7. list_public_profiles funciona sin errores
+            profiles = list_public_profiles()
+            self.assertIsInstance(profiles, list)
+        finally:
+            with get_db_cursor() as cursor:
+                cursor.execute("DELETE FROM transactions WHERE user_id = ?", (partner_id,))
+                cursor.execute("DELETE FROM users WHERE user_id = ?", (partner_id,))
 
 if __name__ == "__main__":
     unittest.main()

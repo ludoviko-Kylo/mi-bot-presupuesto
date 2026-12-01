@@ -54,10 +54,88 @@ def map_category_to_web_id(category: str, tx_type: str, description: str = "") -
             return "premios_regalos"
         return "otros_ingresos"
 
+def _format_transaction_for_web(r: Dict[str, Any]) -> Dict[str, Any]:
+    """Convierte un registro de transacción de BD al formato JSON esperado por la interfaz web."""
+    tx_type = "expense" if r["type"] == "gasto" else "income"
+    raw_cat = r["category"] or ""
+    raw_desc = r["description"] or ""
+
+    # Si el usuario escribió 'en taxi', la verdadera categoría o concepto es 'taxi'
+    if raw_cat.strip().lower() in ("en", "de", "por", "para") and raw_desc.strip():
+        display_concept = raw_desc.strip().capitalize()
+        category_id = map_category_to_web_id(raw_desc, tx_type, raw_desc)
+    else:
+        display_concept = raw_desc.strip().capitalize() if raw_desc.strip() else raw_cat.strip().capitalize()
+        category_id = map_category_to_web_id(raw_cat, tx_type, raw_desc)
+
+    created_at_val = r["created_at"]
+    if hasattr(created_at_val, "strftime"):
+        created_at_raw = created_at_val.strftime("%Y-%m-%d %H:%M:%S")
+    elif created_at_val:
+        created_at_raw = str(created_at_val)
+    else:
+        created_at_raw = ""
+
+    if created_at_raw:
+        date_str = created_at_raw[:10]
+        time_str = created_at_raw[11:19] if len(created_at_raw) >= 19 else created_at_raw[11:]
+        try:
+            dt_obj = datetime.strptime(created_at_raw[:19], "%Y-%m-%d %H:%M:%S")
+            iso_str = dt_obj.isoformat()
+            timestamp_ms = int(dt_obj.timestamp() * 1000)
+        except Exception:
+            iso_str = f"{date_str}T{time_str or '00:00:00'}"
+            timestamp_ms = None
+    else:
+        now = datetime.now()
+        date_str = now.strftime("%Y-%m-%d")
+        time_str = now.strftime("%H:%M:%S")
+        created_at_raw = f"{date_str} {time_str}"
+        iso_str = now.isoformat()
+        timestamp_ms = int(now.timestamp() * 1000)
+
+    return {
+        "id": f"tx_{r['id']}",
+        "raw_id": r["id"],
+        "type": tx_type,
+        "amount": float(r["amount"]),
+        "category": category_id,
+        "concept": display_concept,
+        "date": date_str,
+        "time": time_str,
+        "created_at": created_at_raw,
+        "datetime": iso_str,
+        "timestamp": timestamp_ms,
+        "notes": raw_desc or f"Registrado vía Telegram ({raw_cat})"
+    }
+
+
+def get_transactions_for_user(user_id: int) -> Dict[str, Any]:
+    """Obtiene únicamente las transacciones pertenecientes al usuario autenticado."""
+    with get_db_cursor() as cursor:
+        cursor.execute("SELECT currency FROM users WHERE user_id = ?", (user_id,))
+        user_row = cursor.fetchone()
+        user_currency = (user_row["currency"] if user_row and user_row["currency"] else None) or DEFAULT_CURRENCY
+
+        cursor.execute(
+            "SELECT * FROM transactions WHERE user_id = ? ORDER BY created_at DESC, id DESC",
+            (user_id,)
+        )
+        rows = cursor.fetchall()
+
+    web_transactions = [_format_transaction_for_web(r) for r in rows]
+    return {
+        "currency": user_currency,
+        "last_updated": datetime.now().isoformat(),
+        "total_count": len(web_transactions),
+        "transactions": web_transactions
+    }
+
+
 def export_transactions_to_json(filepath: Optional[str] = None) -> None:
     """
     Exporta todas las transacciones de SQLite al archivo transacciones.json
-    y genera transacciones_data.js para garantizar carga sin problemas de CORS.
+    y genera transacciones_data.js para garantizar carga sin problemas de CORS en uso local.
     """
     target_json = Path(filepath) if filepath else (BASE_DIR / "transacciones.json")
     target_js = BASE_DIR / "transacciones_data.js"
@@ -66,60 +144,7 @@ def export_transactions_to_json(filepath: Optional[str] = None) -> None:
         cursor.execute("SELECT * FROM transactions ORDER BY created_at DESC, id DESC")
         rows = cursor.fetchall()
 
-    web_transactions = []
-    for r in rows:
-        tx_type = "expense" if r["type"] == "gasto" else "income"
-        raw_cat = r["category"] or ""
-        raw_desc = r["description"] or ""
-
-        # Si el usuario escribió 'en taxi', la verdadera categoría o concepto es 'taxi'
-        if raw_cat.strip().lower() in ("en", "de", "por", "para") and raw_desc.strip():
-            display_concept = raw_desc.strip().capitalize()
-            category_id = map_category_to_web_id(raw_desc, tx_type, raw_desc)
-        else:
-            display_concept = raw_desc.strip().capitalize() if raw_desc.strip() else raw_cat.strip().capitalize()
-            category_id = map_category_to_web_id(raw_cat, tx_type, raw_desc)
-
-        created_at_val = r["created_at"]
-        if hasattr(created_at_val, "strftime"):
-            created_at_raw = created_at_val.strftime("%Y-%m-%d %H:%M:%S")
-        elif created_at_val:
-            created_at_raw = str(created_at_val)
-        else:
-            created_at_raw = ""
-
-        if created_at_raw:
-            date_str = created_at_raw[:10]
-            time_str = created_at_raw[11:19] if len(created_at_raw) >= 19 else created_at_raw[11:]
-            try:
-                dt_obj = datetime.strptime(created_at_raw[:19], "%Y-%m-%d %H:%M:%S")
-                iso_str = dt_obj.isoformat()
-                timestamp_ms = int(dt_obj.timestamp() * 1000)
-            except Exception:
-                iso_str = f"{date_str}T{time_str or '00:00:00'}"
-                timestamp_ms = None
-        else:
-            now = datetime.now()
-            date_str = now.strftime("%Y-%m-%d")
-            time_str = now.strftime("%H:%M:%S")
-            created_at_raw = f"{date_str} {time_str}"
-            iso_str = now.isoformat()
-            timestamp_ms = int(now.timestamp() * 1000)
-
-        web_transactions.append({
-            "id": f"tx_{r['id']}",
-            "raw_id": r["id"],
-            "type": tx_type,
-            "amount": float(r["amount"]),
-            "category": category_id,
-            "concept": display_concept,
-            "date": date_str,
-            "time": time_str,
-            "created_at": created_at_raw,
-            "datetime": iso_str,
-            "timestamp": timestamp_ms,
-            "notes": raw_desc or f"Registrado vía Telegram ({raw_cat})"
-        })
+    web_transactions = [_format_transaction_for_web(r) for r in rows]
 
 
     payload = {
@@ -189,6 +214,57 @@ def add_transaction(
     # Sincronizar automáticamente con transacciones.json
     export_transactions_to_json()
     return record
+
+
+def update_transaction(
+    user_id: int,
+    transaction_id: int,
+    type_: str,
+    amount: float,
+    category: str,
+    description: str = "",
+    created_at: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Actualiza una transacción existente verificando estrictamente su propietario."""
+    if amount <= 0:
+        raise ValueError("El monto debe ser un número positivo mayor a 0.")
+
+    clean_type = type_.strip().lower()
+    if clean_type not in ("gasto", "ingreso"):
+        raise ValueError("El tipo debe ser 'gasto' o 'ingreso'.")
+
+    clean_category = category.strip().capitalize() or "Otros"
+    clean_description = (description or "").strip()
+
+    with get_db_cursor() as cursor:
+        if created_at:
+            cursor.execute(
+                """
+                UPDATE transactions
+                SET type = ?, amount = ?, category = ?, description = ?, created_at = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (clean_type, round(amount, 2), clean_category, clean_description, created_at, transaction_id, user_id)
+            )
+        else:
+            cursor.execute(
+                """
+                UPDATE transactions
+                SET type = ?, amount = ?, category = ?, description = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (clean_type, round(amount, 2), clean_category, clean_description, transaction_id, user_id)
+            )
+        if cursor.rowcount == 0:
+            return None
+
+        cursor.execute("SELECT * FROM transactions WHERE id = ? AND user_id = ?", (transaction_id, user_id))
+        row = cursor.fetchone()
+        updated = dict(row) if row else None
+
+    if updated:
+        export_transactions_to_json()
+    return updated
 
 def delete_transaction(user_id: int, transaction_id: int) -> bool:
     """Elimina una transacción por su ID y actualiza el archivo JSON."""

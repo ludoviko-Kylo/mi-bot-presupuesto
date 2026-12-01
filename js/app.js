@@ -14,6 +14,7 @@ class AppController {
 
     this.editingId = null;
     this.pendingDeleteId = null;
+    this.cachedProfiles = [];
 
     this.init();
   }
@@ -25,13 +26,18 @@ class AppController {
     this.populateCategoryFilter();
     this.updatePeriodUI();
     this.updateCloudStatusBadge();
+    this.updateAuthUI();
 
     // Actualización automática al recibir nuevos gastos o ingresos del bot de Telegram
     store.subscribe(() => {
       this.populateMonthFilter();
       this.populateCategoryFilter();
+      this.updateCurrencySelectorUI();
       this.render();
-      console.log('🔄 Interfaz actualizada automáticamente desde transacciones.json');
+    });
+
+    store.subscribeAuth(() => {
+      this.updateAuthUI();
     });
 
     this.render();
@@ -138,6 +144,42 @@ class AppController {
       cloudConfigModal.addEventListener('click', (e) => {
         if (e.target === cloudConfigModal) this.closeCloudModal();
       });
+    }
+
+    // Autenticación por perfil y clave privada
+    const btnAuthLock = document.getElementById('btnAuthLock');
+    const authLoginForm = document.getElementById('authLoginForm');
+    const authProfileSelect = document.getElementById('authProfileSelect');
+    const btnRefreshProfiles = document.getElementById('btnRefreshProfiles');
+    const btnTogglePinVisibility = document.getElementById('btnTogglePinVisibility');
+    const btnLockCloudConfig = document.getElementById('btnLockCloudConfig');
+
+    if (btnAuthLock) {
+      btnAuthLock.addEventListener('click', () => {
+        store.logout(true);
+        const pinInput = document.getElementById('authPinInput');
+        if (pinInput) pinInput.value = '';
+        this.showToast('Sesión bloqueada. Elige un perfil para continuar.', 'info');
+      });
+    }
+    if (authLoginForm) {
+      authLoginForm.addEventListener('submit', (e) => this.handleAuthLogin(e));
+    }
+    if (authProfileSelect) {
+      authProfileSelect.addEventListener('change', () => this.updateSelectedProfileHint());
+    }
+    if (btnRefreshProfiles) {
+      btnRefreshProfiles.addEventListener('click', () => this.loadProfilesIntoLockScreen());
+    }
+    if (btnTogglePinVisibility) {
+      btnTogglePinVisibility.addEventListener('click', () => {
+        const pinInput = document.getElementById('authPinInput');
+        if (!pinInput) return;
+        pinInput.type = pinInput.type === 'password' ? 'text' : 'password';
+      });
+    }
+    if (btnLockCloudConfig) {
+      btnLockCloudConfig.addEventListener('click', () => this.openCloudModal());
     }
 
     // Selector de Períodos en Panel Superior (Hoy, Ayer, Esta semana, Este mes, Todo)
@@ -488,7 +530,7 @@ class AppController {
     const txData = { type, concept, amount, category, date, time, notes };
 
     if (this.editingId) {
-      store.update(this.editingId, txData);
+      await store.update(this.editingId, txData);
       this.showToast('Movimiento actualizado con éxito', 'success');
     } else {
       await store.add(txData);
@@ -654,7 +696,143 @@ class AppController {
       newUrl ? `Backend configurado: ${newUrl}` : 'Configuración restablecida a URL relativa',
       'success'
     );
+    if (store.isCloudMode() && !store.isAuthenticated()) {
+      this.loadProfilesIntoLockScreen();
+    }
     this.render();
+  }
+
+  updateCurrencySelectorUI() {
+    const currencySelector = document.getElementById('currencySelector');
+    if (currencySelector && store.currency) {
+      currencySelector.value = store.currency;
+    }
+  }
+
+  updateAuthUI() {
+    const overlay = document.getElementById('authLockOverlay');
+    const authUserName = document.getElementById('authUserName');
+    const btnAuthLock = document.getElementById('btnAuthLock');
+
+    if (!store.isCloudMode()) {
+      if (overlay) {
+        overlay.classList.add('hidden');
+        overlay.classList.remove('flex');
+      }
+      if (btnAuthLock) btnAuthLock.classList.add('hidden');
+      return;
+    }
+
+    if (btnAuthLock) btnAuthLock.classList.remove('hidden');
+
+    if (store.isAuthenticated()) {
+      if (overlay) {
+        overlay.classList.add('hidden');
+        overlay.classList.remove('flex');
+      }
+      if (authUserName && store.authUser) {
+        authUserName.textContent = store.authUser.display_name || 'Mi Perfil';
+      }
+      this.updateCurrencySelectorUI();
+    } else {
+      if (authUserName) authUserName.textContent = 'Bloqueado';
+      if (overlay) {
+        overlay.classList.remove('hidden');
+        overlay.classList.add('flex');
+      }
+      this.loadProfilesIntoLockScreen();
+    }
+  }
+
+  async loadProfilesIntoLockScreen() {
+    const select = document.getElementById('authProfileSelect');
+    const errBox = document.getElementById('authErrorMsg');
+    if (!select) return;
+
+    try {
+      const profiles = await store.fetchProfiles();
+      this.cachedProfiles = profiles;
+      if (profiles.length === 0) {
+        select.innerHTML = '<option value="">Sin perfiles aún (envía /start en Telegram)</option>';
+      } else {
+        select.innerHTML = profiles.map(p => {
+          const lockLabel = p.has_pin ? '🔒' : '⚠️ Sin clave';
+          return `<option value="${p.user_id}">${this.escapeHTML(p.display_name)} (${lockLabel})</option>`;
+        }).join('');
+      }
+      if (errBox) errBox.classList.add('hidden');
+      this.updateSelectedProfileHint();
+    } catch (err) {
+      select.innerHTML = '<option value="">Error al cargar perfiles</option>';
+      if (errBox) {
+        errBox.textContent = 'No se pudo conectar con el servidor para cargar los perfiles.';
+        errBox.classList.remove('hidden');
+      }
+    }
+  }
+
+  updateSelectedProfileHint() {
+    const select = document.getElementById('authProfileSelect');
+    const hint = document.getElementById('authNoPinHint');
+    const errBox = document.getElementById('authErrorMsg');
+    if (errBox) errBox.classList.add('hidden');
+    if (!select || !hint) return;
+
+    const selectedId = Number(select.value);
+    const profile = this.cachedProfiles.find(p => Number(p.user_id) === selectedId);
+    if (profile && !profile.has_pin) {
+      hint.classList.remove('hidden');
+    } else {
+      hint.classList.add('hidden');
+    }
+  }
+
+  async handleAuthLogin(e) {
+    e.preventDefault();
+    const select = document.getElementById('authProfileSelect');
+    const pinInput = document.getElementById('authPinInput');
+    const errBox = document.getElementById('authErrorMsg');
+    const btnUnlock = document.getElementById('btnAuthUnlock');
+
+    const userId = select ? select.value : '';
+    const pin = pinInput ? pinInput.value.trim() : '';
+
+    if (!userId) {
+      if (errBox) {
+        errBox.textContent = 'Selecciona un perfil primero (o envía /start al bot de Telegram).';
+        errBox.classList.remove('hidden');
+      }
+      return;
+    }
+
+    const originalHtml = btnUnlock ? btnUnlock.innerHTML : '';
+    if (btnUnlock) {
+      btnUnlock.disabled = true;
+      btnUnlock.innerHTML = '<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i> Verificando...';
+      if (window.lucide) window.lucide.createIcons();
+    }
+
+    try {
+      const user = await store.loginWithPin(userId, pin);
+      if (pinInput) pinInput.value = '';
+      if (errBox) errBox.classList.add('hidden');
+      this.populateMonthFilter();
+      this.populateCategoryFilter();
+      this.updateAuthUI();
+      this.render();
+      this.showToast(`Bienvenido, ${user.display_name}`, 'success');
+    } catch (err) {
+      if (errBox) {
+        errBox.textContent = err.message || 'Clave incorrecta.';
+        errBox.classList.remove('hidden');
+      }
+    } finally {
+      if (btnUnlock) {
+        btnUnlock.disabled = false;
+        btnUnlock.innerHTML = originalHtml;
+        if (window.lucide) window.lucide.createIcons();
+      }
+    }
   }
 
   updateCloudStatusBadge() {

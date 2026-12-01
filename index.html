@@ -76,6 +76,12 @@
             <span>Bot Telegram Activo</span>
           </div>
 
+          <!-- Indicador de usuario autenticado y bloqueo/cambio de perfil -->
+          <button id="btnAuthLock" class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold border border-slate-200/80 shadow-xs transition-colors" title="Bloquear o cambiar de perfil con clave">
+            <i data-lucide="lock" class="w-3.5 h-3.5 text-slate-600"></i>
+            <span id="authUserName">Perfil</span>
+          </button>
+
           <!-- Indicador / Configuración de Conexión Nube -->
           <button id="btnCloudConfig" class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50/80 hover:bg-indigo-100/80 text-indigo-700 text-xs font-semibold border border-indigo-200/80 shadow-xs transition-colors" title="Configurar conexión con backend en la nube (Render / Railway)">
             <i data-lucide="cloud" class="w-3.5 h-3.5 text-indigo-600"></i>
@@ -603,7 +609,7 @@
       </div>
       <h3 class="text-lg font-bold text-slate-900 mb-2">¿Restablecer todo de fábrica?</h3>
       <p class="text-xs text-slate-500 leading-relaxed mb-4">
-        Esta acción es <strong class="text-rose-600 font-semibold">permanente e irreversible</strong>. Se eliminarán físicamente todos los registros de la <strong>base de datos SQLite</strong>, los archivos de sincronización del bot y la memoria local (LocalStorage).
+        Esta acción es <strong class="text-rose-600 font-semibold">permanente e irreversible</strong>. Se eliminarán físicamente todos <strong>tus registros</strong> de la base de datos y de la memoria local (sin afectar a otros perfiles).
       </p>
       <div class="p-3 bg-amber-50 border border-amber-200 rounded-xl text-left text-xs text-amber-800 mb-6 flex items-start gap-2.5">
         <i data-lucide="alert-triangle" class="w-4 h-4 text-amber-600 shrink-0 mt-0.5"></i>
@@ -686,6 +692,83 @@
             <span>Guardar</span>
           </button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pantalla de Bloqueo y Selección Segura de Perfil -->
+  <div id="authLockOverlay" class="fixed inset-0 z-40 hidden items-center justify-center p-4 bg-slate-900/80 backdrop-blur-md animate-fade-in">
+    <div class="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 p-6 sm:p-7 animate-modal-enter">
+      <div class="text-center mb-5">
+        <div class="w-14 h-14 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto mb-3 border border-indigo-100 shadow-sm">
+          <i data-lucide="shield-check" class="w-7 h-7"></i>
+        </div>
+        <h2 class="text-lg font-bold text-slate-900">Acceso Privado al Presupuesto</h2>
+        <p class="text-xs text-slate-500 mt-1">
+          Elige tu perfil e ingresa tu clave personal para ver o editar tus movimientos.
+        </p>
+      </div>
+
+      <form id="authLoginForm" class="space-y-4">
+        <div>
+          <div class="flex items-center justify-between mb-1.5">
+            <label for="authProfileSelect" class="block text-[11px] font-semibold text-slate-600 uppercase tracking-wider">
+              Perfil
+            </label>
+            <button type="button" id="btnRefreshProfiles" class="text-[11px] font-semibold text-indigo-600 hover:text-indigo-700 inline-flex items-center gap-1">
+              <i data-lucide="refresh-cw" class="w-3 h-3"></i>
+              <span>Actualizar</span>
+            </button>
+          </div>
+          <div class="relative">
+            <select id="authProfileSelect" class="w-full appearance-none px-3.5 py-2.5 text-sm font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 transition-all cursor-pointer">
+              <option value="">Cargando perfiles...</option>
+            </select>
+            <i data-lucide="chevron-down" class="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+          </div>
+        </div>
+
+        <div id="authNoPinHint" class="hidden p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 leading-relaxed">
+          <strong>Este perfil aún no tiene clave.</strong><br>
+          Abre tu chat con el bot en Telegram y envía <code>/clave tu_clave</code> (ej. <code>/clave 4589</code>) para activarla con seguridad.
+        </div>
+
+        <div>
+          <label for="authPinInput" class="block text-[11px] font-semibold text-slate-600 uppercase tracking-wider mb-1.5">
+            Clave privada
+          </label>
+          <div class="relative">
+            <input
+              type="password"
+              id="authPinInput"
+              autocomplete="current-password"
+              placeholder="Ingresa tu clave secreta"
+              class="w-full pl-3.5 pr-10 py-2.5 text-sm text-slate-900 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 transition-all"
+              required
+            >
+            <button type="button" id="btnTogglePinVisibility" class="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600" title="Mostrar/Ocultar clave">
+              <i data-lucide="eye" class="w-4 h-4"></i>
+            </button>
+          </div>
+        </div>
+
+        <div id="authErrorMsg" class="hidden p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium"></div>
+
+        <button
+          type="submit"
+          id="btnAuthUnlock"
+          class="w-full py-2.5 px-4 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-md shadow-indigo-600/25 transition-all active:scale-[0.99] flex items-center justify-center gap-2"
+        >
+          <i data-lucide="unlock" class="w-4 h-4"></i>
+          <span>Desbloquear Mi Presupuesto</span>
+        </button>
+      </form>
+
+      <div class="mt-5 pt-4 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+        <span>¿Cambiaste o olvidaste tu clave? Usa <code>/clave</code> en Telegram.</span>
+        <button type="button" id="btnLockCloudConfig" class="text-indigo-600 hover:text-indigo-700 font-semibold shrink-0">
+          Servidor
+        </button>
       </div>
     </div>
   </div>

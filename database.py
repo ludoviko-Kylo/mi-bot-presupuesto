@@ -1,7 +1,10 @@
+import hashlib
+import hmac
+import secrets
 import sqlite3
 import threading
 from contextlib import contextmanager
-from typing import Generator, Any, Optional
+from typing import Generator, Any, Optional, List, Dict
 import config
 
 _lock = threading.Lock()
@@ -129,9 +132,13 @@ def init_db() -> None:
                     username TEXT,
                     first_name TEXT,
                     currency TEXT DEFAULT '$',
+                    web_pin_hash TEXT DEFAULT '',
+                    web_token TEXT DEFAULT '',
                     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
                 );
             """)
+            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS web_pin_hash TEXT DEFAULT '';")
+            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS web_token TEXT DEFAULT '';")
 
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS transactions (
@@ -162,9 +169,17 @@ def init_db() -> None:
                     username TEXT,
                     first_name TEXT,
                     currency TEXT DEFAULT '$',
+                    web_pin_hash TEXT DEFAULT '',
+                    web_token TEXT DEFAULT '',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
             """)
+            cursor.execute("PRAGMA table_info(users);")
+            existing_cols = {row["name"] for row in cursor.fetchall()}
+            if "web_pin_hash" not in existing_cols:
+                cursor.execute("ALTER TABLE users ADD COLUMN web_pin_hash TEXT DEFAULT '';")
+            if "web_token" not in existing_cols:
+                cursor.execute("ALTER TABLE users ADD COLUMN web_token TEXT DEFAULT '';")
 
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS transactions (
@@ -214,3 +229,125 @@ def get_or_create_user(user_id: int, username: str = "", first_name: str = "") -
         )
         cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
         return dict(cursor.fetchone())
+
+
+def hash_pin(pin: str) -> str:
+    """Genera un hash PBKDF2-HMAC-SHA256 con salt aleatorio para la clave web."""
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
+    return f"{salt}${digest}"
+
+
+def verify_pin(pin: str, stored_hash: str) -> bool:
+    """Verifica una clave en texto plano contra el hash almacenado en tiempo constante."""
+    if not pin or not stored_hash or "$" not in stored_hash:
+        return False
+    salt, expected_hex = stored_hash.split("$", 1)
+    candidate_hex = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
+    return hmac.compare_digest(candidate_hex, expected_hex)
+
+
+def set_user_web_pin(user_id: int, pin: str) -> None:
+    """Configura la clave web del usuario y revoca sesiones anteriores."""
+    clean_pin = (pin or "").strip()
+    if len(clean_pin) < 4:
+        raise ValueError("La clave debe tener al menos 4 caracteres.")
+    pin_hash = hash_pin(clean_pin)
+    with get_db_cursor() as cursor:
+        cursor.execute(
+            "UPDATE users SET web_pin_hash = ?, web_token = '' WHERE user_id = ?",
+            (pin_hash, user_id)
+        )
+
+
+def authenticate_user_pin(user_id: int, pin: str) -> Optional[Dict[str, Any]]:
+    """Valida la clave del perfil seleccionado y devuelve token de sesión + perfil."""
+    clean_pin = (pin or "").strip()
+    if not clean_pin:
+        return None
+    with get_db_cursor() as cursor:
+        cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+        row = cursor.fetchone()
+        if not row:
+            return None
+        user = dict(row)
+        stored_hash = user.get("web_pin_hash") or ""
+        if not verify_pin(clean_pin, stored_hash):
+            return None
+        token = user.get("web_token") or ""
+        if not token:
+            token = secrets.token_urlsafe(32)
+            cursor.execute("UPDATE users SET web_token = ? WHERE user_id = ?", (token, user_id))
+        return {
+            "user_id": user["user_id"],
+            "display_name": user.get("first_name") or user.get("username") or f"Usuario {user['user_id']}",
+            "username": user.get("username") or "",
+            "currency": user.get("currency") or getattr(config, "DEFAULT_CURRENCY", "$"),
+            "token": token,
+        }
+
+
+def get_user_by_web_token(token: str) -> Optional[Dict[str, Any]]:
+    """Obtiene el usuario autenticado por su token web o None si es inválido."""
+    clean_token = (token or "").strip()
+    if not clean_token:
+        return None
+    with get_db_cursor() as cursor:
+        cursor.execute("SELECT * FROM users WHERE web_token = ?", (clean_token,))
+        row = cursor.fetchone()
+        if not row:
+            return None
+        user = dict(row)
+        return {
+            "user_id": user["user_id"],
+            "display_name": user.get("first_name") or user.get("username") or f"Usuario {user['user_id']}",
+            "username": user.get("username") or "",
+            "currency": user.get("currency") or getattr(config, "DEFAULT_CURRENCY", "$"),
+        }
+
+
+def list_public_profiles() -> List[Dict[str, Any]]:
+    """Lista los perfiles disponibles para seleccionar en la pantalla de bloqueo (sin datos financieros)."""
+    with get_db_cursor() as cursor:
+        cursor.execute("""
+            SELECT
+                u.user_id,
+                u.username,
+                u.first_name,
+                u.web_pin_hash,
+                COUNT(t.id) AS tx_count
+            FROM users u
+            LEFT JOIN transactions t ON t.user_id = u.user_id
+            WHERE u.user_id != 99999999
+            GROUP BY u.user_id, u.username, u.first_name, u.web_pin_hash, u.created_at
+            ORDER BY u.created_at ASC, u.user_id ASC
+        """)
+        rows = cursor.fetchall()
+
+    profiles = []
+    for r in rows:
+        uid = r["user_id"]
+        has_pin = bool((r["web_pin_hash"] or "").strip())
+        tx_count = int(r["tx_count"] or 0)
+        # Ocultar el usuario genérico 1 si no tiene movimientos ni clave configurada
+        if uid == 1 and tx_count == 0 and not has_pin:
+            continue
+        name = (r["first_name"] or "").strip()
+        if not name or name == "Usuario":
+            uname = (r["username"] or "").strip()
+            name = f"@{uname}" if uname else f"Cuenta #{str(uid)[-4:]}"
+        profiles.append({
+            "user_id": uid,
+            "display_name": name,
+            "has_pin": has_pin,
+        })
+    return profiles
+
+
+def update_user_currency(user_id: int, currency: str) -> None:
+    """Actualiza la moneda preferida del usuario."""
+    clean_currency = (currency or "").strip()[:10]
+    if not clean_currency:
+        return
+    with get_db_cursor() as cursor:
+        cursor.execute("UPDATE users SET currency = ? WHERE user_id = ?", (clean_currency, user_id))

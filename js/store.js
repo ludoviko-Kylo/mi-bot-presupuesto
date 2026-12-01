@@ -1,7 +1,9 @@
-// Gestión de estado y persistencia en LocalStorage
+// Gestión de estado, autenticación por perfil y persistencia
 const STORAGE_KEY = 'mi_presupuesto_transactions_v1';
 const PREFS_KEY = 'mi_presupuesto_prefs_v1';
 const API_URL_KEY = 'mi_presupuesto_api_url';
+const AUTH_TOKEN_KEY = 'mi_presupuesto_auth_token';
+const AUTH_USER_KEY = 'mi_presupuesto_auth_user';
 
 // Obtiene la URL base de la API (Render, Railway, Cloudflare, etc.)
 function getApiBaseUrl() {
@@ -124,31 +126,178 @@ class TransactionStore {
     this.currency = 'S/';
     this.transactions = [];
     this.listeners = [];
+    this.authListeners = [];
     this.lastHash = '';
-    
+    this.authToken = localStorage.getItem(AUTH_TOKEN_KEY) || '';
+    try {
+      const savedUser = localStorage.getItem(AUTH_USER_KEY);
+      this.authUser = savedUser ? JSON.parse(savedUser) : null;
+    } catch {
+      this.authUser = null;
+    }
+
     // Carga inicial inmediata
     this.init();
   }
 
-  init() {
-    // 1. Carga inmediata desde objeto local embebido (soporta protocolo file:// y offline)
-    if (window.LOCAL_TRANSACTIONS) {
-      this.parsePayload(window.LOCAL_TRANSACTIONS);
+  isCloudMode() {
+    return window.location.protocol.startsWith('http') || Boolean(getApiBaseUrl());
+  }
+
+  isAuthenticated() {
+    return Boolean(this.authToken && this.authUser);
+  }
+
+  getAuthHeaders(extraHeaders = {}) {
+    const headers = { ...extraHeaders };
+    if (this.authToken) {
+      headers['Authorization'] = `Bearer ${this.authToken}`;
     }
+    return headers;
+  }
 
-    // 2. Carga directa desde transacciones.json vía fetch
-    this.loadFromJSON();
+  subscribeAuth(listener) {
+    if (typeof listener === 'function') {
+      this.authListeners.push(listener);
+    }
+  }
 
-    // 3. Fallback de localStorage si aún no hay datos
-    if (this.transactions.length === 0) {
-      const stored = this.loadFromStorage();
-      if (stored && stored.length > 0) {
-        this.transactions = stored;
+  notifyAuthListeners() {
+    this.authListeners.forEach(fn => {
+      try {
+        fn(this.authUser);
+      } catch (err) {
+        console.error('Error en listener de autenticación:', err);
+      }
+    });
+  }
+
+  init() {
+    if (this.isCloudMode()) {
+      // En modo web/nube, exigir sesión autenticada antes de mostrar cualquier dato
+      if (this.authToken) {
+        const stored = this.loadFromStorage();
+        if (stored && stored.length > 0) {
+          this.transactions = stored;
+        }
+        this.verifySession().then(valid => {
+          if (valid) {
+            this.loadFromJSON();
+          }
+        });
+      } else {
+        this.transactions = [];
+        try {
+          localStorage.removeItem(STORAGE_KEY);
+        } catch {}
+      }
+    } else {
+      // Fallback local file:// sin servidor
+      if (window.LOCAL_TRANSACTIONS) {
+        this.parsePayload(window.LOCAL_TRANSACTIONS);
+      }
+      if (this.transactions.length === 0) {
+        const stored = this.loadFromStorage();
+        if (stored && stored.length > 0) {
+          this.transactions = stored;
+        }
       }
     }
 
-    // 4. Iniciar sincronización periódica (cada 3 segundos) para reflejar gastos del bot en vivo
+    // Iniciar sincronización periódica (cada 3 segundos) para reflejar gastos del bot en vivo
     this.startAutoSync();
+  }
+
+  async verifySession() {
+    if (!this.authToken || !this.isCloudMode()) return false;
+    try {
+      const apiBase = getApiBaseUrl();
+      const res = await fetch(`${apiBase}/api/auth/me?_t=${Date.now()}`, {
+        headers: this.getAuthHeaders()
+      });
+      if (res.status === 401) {
+        this.logout(true);
+        return false;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.user) {
+          this.authUser = data.user;
+          if (data.user.currency) {
+            this.currency = data.user.currency;
+          }
+          localStorage.setItem(AUTH_USER_KEY, JSON.stringify(this.authUser));
+          this.notifyAuthListeners();
+          return true;
+        }
+      }
+    } catch (e) {
+      // Mantener sesión si es un error temporal de red
+    }
+    return Boolean(this.authToken);
+  }
+
+  async fetchProfiles() {
+    const apiBase = getApiBaseUrl();
+    const res = await fetch(`${apiBase}/api/users?_t=${Date.now()}`);
+    if (!res.ok) {
+      throw new Error('No se pudieron obtener los perfiles.');
+    }
+    const data = await res.json();
+    return data.users || [];
+  }
+
+  async loginWithPin(userId, pin) {
+    const apiBase = getApiBaseUrl();
+    const res = await fetch(`${apiBase}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: Number(userId), pin: String(pin || '') })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.message || 'No se pudo iniciar sesión.');
+      err.code = data.code || '';
+      throw err;
+    }
+
+    // Limpiar cualquier caché anterior antes de cargar el perfil autenticado
+    this.transactions = [];
+    this.lastHash = '';
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {}
+
+    this.authToken = data.token;
+    this.authUser = data.user;
+    if (data.user && data.user.currency) {
+      this.currency = data.user.currency;
+    }
+    localStorage.setItem(AUTH_TOKEN_KEY, this.authToken);
+    localStorage.setItem(AUTH_USER_KEY, JSON.stringify(this.authUser));
+
+    await this.loadFromJSON();
+    this.notifyAuthListeners();
+    this.notifyListeners();
+    return this.authUser;
+  }
+
+  logout(notify = true) {
+    this.authToken = '';
+    this.authUser = null;
+    this.transactions = [];
+    this.lastHash = '';
+    try {
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      localStorage.removeItem(AUTH_USER_KEY);
+      localStorage.removeItem(STORAGE_KEY);
+    } catch (e) {
+      console.warn('Error al limpiar sesión:', e);
+    }
+    if (notify) {
+      this.notifyAuthListeners();
+      this.notifyListeners();
+    }
   }
 
   parsePayload(payload) {
@@ -188,10 +337,19 @@ class TransactionStore {
   }
 
   async loadFromJSON() {
+    if (this.isCloudMode() && !this.authToken) {
+      return false;
+    }
     try {
       const apiBase = getApiBaseUrl();
-      const url = `${apiBase}/transacciones.json?_t=${Date.now()}`;
-      const res = await fetch(url);
+      const url = `${apiBase}/api/transactions?_t=${Date.now()}`;
+      const res = await fetch(url, {
+        headers: this.getAuthHeaders()
+      });
+      if (res.status === 401) {
+        this.logout(true);
+        return false;
+      }
       if (res.ok) {
         const data = await res.json();
         const hasChanges = this.parsePayload(data);
@@ -207,11 +365,12 @@ class TransactionStore {
   }
 
   startAutoSync() {
-    // Sondear periódicamente si estamos sobre HTTP o si hay una API configurada
-    const shouldSync = window.location.protocol.startsWith('http') || Boolean(getApiBaseUrl());
-    if (shouldSync) {
+    // Sondear periódicamente solo cuando exista una sesión autenticada
+    if (this.isCloudMode()) {
       setInterval(async () => {
-        await this.loadFromJSON();
+        if (this.authToken) {
+          await this.loadFromJSON();
+        }
       }, 3000);
     }
   }
@@ -251,12 +410,24 @@ class TransactionStore {
     return this.currency || 'S/';
   }
 
-  setCurrency(symbol) {
+  async setCurrency(symbol) {
     this.currency = symbol;
     try {
       localStorage.setItem(PREFS_KEY, JSON.stringify({ currency: symbol }));
     } catch (e) {
       console.warn('Error al guardar preferencias:', e);
+    }
+    if (this.isCloudMode() && this.authToken) {
+      try {
+        const apiBase = getApiBaseUrl();
+        await fetch(`${apiBase}/api/user/currency`, {
+          method: 'PUT',
+          headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ currency: symbol })
+        });
+      } catch (e) {
+        console.warn('Error al sincronizar moneda en backend:', e);
+      }
     }
   }
 
@@ -365,9 +536,9 @@ class TransactionStore {
     const shouldSend = window.location.protocol.startsWith('http') || Boolean(apiBase);
     if (shouldSend) {
       try {
-        await fetch(`${apiBase}/api/transactions`, {
+        const res = await fetch(`${apiBase}/api/transactions`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             type: newTx.type,
             amount: newTx.amount,
@@ -377,6 +548,18 @@ class TransactionStore {
             created_at: fullDateTime
           })
         });
+        if (res.status === 401) {
+          this.logout(true);
+          throw new Error('Sesión expirada. Ingresa tu clave nuevamente.');
+        }
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.transaction) {
+            this.transactions[0] = data.transaction;
+            this.lastHash = JSON.stringify(this.transactions);
+            this.saveToStorage(this.transactions);
+          }
+        }
       } catch (err) {
         console.warn('Error al guardar movimiento en backend:', err);
       }
@@ -386,7 +569,7 @@ class TransactionStore {
     return newTx;
   }
 
-  update(id, updatedData) {
+  async update(id, updatedData) {
     const index = this.transactions.findIndex(tx => tx.id === id);
     if (index === -1) return null;
 
@@ -408,7 +591,42 @@ class TransactionStore {
       notes: updatedData.notes ? updatedData.notes.trim() : ''
     };
 
+    this.lastHash = JSON.stringify(this.transactions);
     this.saveToStorage(this.transactions);
+
+    const apiBase = getApiBaseUrl();
+    const shouldSend = window.location.protocol.startsWith('http') || Boolean(apiBase);
+    if (shouldSend) {
+      try {
+        const res = await fetch(`${apiBase}/api/transactions/${id}`, {
+          method: 'PUT',
+          headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            type: updatedData.type,
+            amount: parseFloat(updatedData.amount) || 0,
+            category: updatedData.category,
+            concept: updatedData.concept.trim(),
+            description: updatedData.notes ? updatedData.notes.trim() : '',
+            created_at: fullDateTime
+          })
+        });
+        if (res.status === 401) {
+          this.logout(true);
+          throw new Error('Sesión expirada. Ingresa tu clave nuevamente.');
+        }
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.transaction) {
+            this.transactions[index] = data.transaction;
+            this.lastHash = JSON.stringify(this.transactions);
+            this.saveToStorage(this.transactions);
+          }
+        }
+      } catch (err) {
+        console.warn('Error al actualizar en backend:', err);
+      }
+    }
+
     this.notifyListeners();
     return this.transactions[index];
   }
@@ -416,15 +634,20 @@ class TransactionStore {
   async delete(id) {
     const initialLen = this.transactions.length;
     this.transactions = this.transactions.filter(tx => tx.id !== id);
+    this.lastHash = JSON.stringify(this.transactions);
     this.saveToStorage(this.transactions);
 
     const apiBase = getApiBaseUrl();
     const shouldSend = window.location.protocol.startsWith('http') || Boolean(apiBase);
     if (shouldSend) {
       try {
-        await fetch(`${apiBase}/api/transactions/${id}`, {
-          method: 'DELETE'
+        const res = await fetch(`${apiBase}/api/transactions/${id}`, {
+          method: 'DELETE',
+          headers: this.getAuthHeaders()
         });
+        if (res.status === 401) {
+          this.logout(true);
+        }
       } catch (err) {
         console.warn('Error al borrar en backend:', err);
       }
@@ -461,15 +684,18 @@ class TransactionStore {
       };
     }
 
-    // Enviar DELETE al backend (remoto o local) para borrar físicamente
+    // Enviar DELETE al backend (remoto o local) para borrar físicamente solo los registros del usuario
     const apiBase = getApiBaseUrl();
     const shouldSend = window.location.protocol.startsWith('http') || Boolean(apiBase);
     if (shouldSend) {
       try {
-        await fetch(`${apiBase}/api/transactions`, {
+        const res = await fetch(`${apiBase}/api/transactions`, {
           method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' }
+          headers: this.getAuthHeaders({ 'Content-Type': 'application/json' })
         });
+        if (res.status === 401) {
+          this.logout(true);
+        }
       } catch (err) {
         console.warn('Error al enviar DELETE /api/transactions:', err);
       }
